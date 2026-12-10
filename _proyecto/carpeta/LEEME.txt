@@ -60,3 +60,6 @@ REGISTRO DE CAMBIOS
              Arreglo: los paneles ocultos (conversación con Claude en la web de
              GitHub, importar progreso) ya no se muestran cuando no deben.
              Para quitarla: pedir «quita la pestaña Firenze» (el progreso no se toca).
+2026-12-10 · Quitada la pestaña provisional «Firenze» (el progreso no se toca).
+             Sus fuentes siguen en _proyecto/firenze por si se quiere recuperar:
+             python3 inject.py --app ../app/app.html
