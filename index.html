@@ -296,6 +296,10 @@ button.li:hover{background:var(--sunk)}
 .sync{display:inline-flex;align-items:center;gap:6px;font-size:.78rem;color:var(--muted)}
 .sync i{width:8px;height:8px;border-radius:50%;background:var(--line)}
 .sync.on i{background:var(--ok)}
+.sync.wait i{background:var(--warn)}
+.sync.warn{color:var(--bad)}.sync.warn i{background:var(--bad)}
+.sync-warn{border-left:4px solid var(--bad)}
+a.btn{justify-content:center;text-align:center;text-decoration:none}
 .empty{padding:28px 18px;text-align:center;color:var(--muted)}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 
@@ -558,6 +562,8 @@ const POS = {v:"verbo",s:"sustantivo",adj:"adjetivo",adv:"adverbio",prep:"prepos
 
 /* ---------- Estado ---------- */
 const LS_KEY = "prossima-fermata-v1";
+// Identificador de este dispositivo (solo para contar bien la XP al fusionar)
+const DEV = (() => { try { let d = localStorage.getItem("pf-dev"); if (!d) { d = "d" + Math.random().toString(36).slice(2, 10); localStorage.setItem("pf-dev", d); } return d; } catch { return "d" + Math.random().toString(36).slice(2, 10); } })();
 function fresh() {
   return {v:1, updatedAt:0, onboarded:false,
     settings:{name:"", gender:"o", newPerDay:8, goal:60, rate:0.95, autoSpeak:true, unlockAll:false, sound:true, textSize:1, theme:"auto"},
@@ -566,22 +572,42 @@ function fresh() {
     stats:{}, tstat:{}, wl:{},
     storie:{}, vstat:{t:{}, p:{}, v:{}}, vpref:null, placed:null,
     // Fase 3 (Claude): diario, errores recurrentes, mazos generados e informes de conversación
-    diary:[], diaryDraft:"", aiErr:{}, aiDecks:[], aiReports:[]};
+    diary:[], diaryDraft:"", aiErr:{}, aiDecks:[], aiReports:[],
+    // Guardado v2: epoch (solo sube al restaurar o borrar) y registros de borrado para fusionar sin resucitar nada
+    epoch:0, customDel:{}, aiDecksDel:{}, errorsFix:{}, dx:{}};
 }
+const hashStr = str => { let h = 5381; for (let i = 0; i < str.length; i++) h = ((h * 33) ^ str.charCodeAt(i)) >>> 0; return h.toString(36); };
 function migrate(s) {
   const f = fresh();
-  s = Object.assign(f, s || {});
+  s = Object.assign(f, s && typeof s === "object" ? s : {});
   s.settings = Object.assign(fresh().settings, s.settings || {});
+  for (const k of ["srs", "units", "grammar", "dialogs", "days", "errors", "stats", "tstat", "wl", "storie", "aiErr", "customDel", "aiDecksDel", "errorsFix", "dx"]) if (!s[k] || typeof s[k] !== "object" || Array.isArray(s[k])) s[k] = {};
+  for (const k of ["custom", "diary", "aiDecks", "aiReports"]) if (!Array.isArray(s[k])) s[k] = [];
+  if (!Object.keys(s.dx).length && Object.keys(s.days).length) s.dx = {base: Object.assign({}, s.days)};
+  // Tarjetas propias: de posición (u:0, u:1…) a id estable (u:k…), para poder fusionar dispositivos sin mezclar tarjetas
+  const ren = {}, used = new Set(s.custom.filter(c => c && c.id).map(c => String(c.id)));
+  s.custom = s.custom.filter(c => c && c.it);
+  s.custom.forEach((c, i) => {
+    if (c.id) return;
+    let id = "k" + hashStr(String(c.it).toLowerCase().trim()); while (used.has(id)) id += "x";
+    used.add(id); c.id = id; c.at = +c.at || 1; ren["u:" + i] = "u:" + id;
+  });
+  if (Object.keys(ren).length) { const re = {}; for (const [k, v] of Object.entries(s.srs)) re[ren[k] || k] = v; s.srs = re; }
   return s;
 }
 let S;
 try { S = migrate(JSON.parse(localStorage.getItem(LS_KEY))); } catch { S = fresh(); }
 function saveLocal() { try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch {} }
-function save() { S.updatedAt = Date.now(); saveLocal(); scheduleSync(); }
+function save() { S.updatedAt = Date.now(); saveLocal(); schedulePush(); }
+function pushCustom(c) {
+  const id0 = "k" + hashStr(String(c.it).toLowerCase().trim()); let id = id0;
+  if (S.custom.some(x => String(x.id) === id)) id = id0 + Date.now().toString(36);
+  S.custom.push(Object.assign({}, c, {id, at: Date.now()}));
+}
 
 const dayNum = () => Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / 864e5);
 const dayKey = (n = dayNum()) => new Date(n * 864e5).toISOString().slice(0, 10);
-function addXP(n) { const k = dayKey(); S.days[k] = (S.days[k] || 0) + n; S.xp += n; }
+function addXP(n) { const k = dayKey(); S.days[k] = (S.days[k] || 0) + n; S.xp += n; const m = S.dx[DEV] || (S.dx[DEV] = {}); m[k] = (m[k] || 0) + n; }
 function streak() {
   let n = dayNum(), c = 0;
   if (!S.days[dayKey(n)]) n--;
@@ -594,6 +620,7 @@ function grade(key, q) {
   const t = dayNum();
   if (!S.srs[key] && !key.startsWith("g:")) { const k = dayKey(); S.wl[k] = (S.wl[k] || 0) + 1; }
   const s = S.srs[key] || {e:2.5, i:0, r:0, l:0, d:t};
+  s.t = Date.now();
   if (q === 0) { s.r = 0; s.l++; s.i = 0; s.d = t; s.e = Math.max(1.3, s.e - 0.2); }
   else {
     s.r++;
@@ -613,7 +640,7 @@ function item(key) {
   const [k, a, b] = key.split(":");
   if (k === "w") { const w = DATA.words[+a]; const ex = EXAMPLES[+a] || []; return w && {key, it:w[0], es:w[1], pos:w[2], exIt:ex[0] || "", exEs:ex[1] || ""}; }
   if (k === "c") { const c = DECK[a] && DECK[a].cards[+b]; return c && {key, it:c[0], es:c[1], exIt:c[2], exEs:c[3]}; }
-  if (k === "u") { const c = S.custom[+a]; return c && {key, it:c.it, es:c.es, exIt:c.ex || "", exEs:c.exEs || ""}; }
+  if (k === "u") { const c = S.custom.find(x => String(x.id) === a) || (/^\d+$/.test(a) ? S.custom[+a] : null); return c && {key, it:c.it, es:c.es, exIt:c.ex || "", exEs:c.exEs || ""}; }
   if (k === "a") { const d = S.aiDecks.find(x => x.id === a); const c = d && d.cards[+b]; return c && {key, it:c.it, es:c.es, exIt:c.ex || "", exEs:c.exEs || ""}; }
   return null;
 }
@@ -928,11 +955,6 @@ const VIEWS = {};
 const IT_DAYS = ["domenica","lunedì","martedì","mercoledì","giovedì","venerdì","sabato"];
 const IT_MONTHS = ["gennaio","febbraio","marzo","aprile","maggio","giugno","luglio","agosto","settembre","ottobre","novembre","dicembre"];
 function greeting() { const h = new Date().getHours(); return h < 13 ? "Buongiorno" : h < 18 ? "Buon pomeriggio" : "Buonasera"; }
-function syncBadge() {
-  const on = SYNC.status === "synced";
-  const txt = on ? "Sincronizado entre dispositivos" : SYNC.status === "error" ? "Sin conexión: guardado aquí" : "Guardado en este dispositivo";
-  return `<span class="sync ${on ? "on" : ""}" id="sync"><i></i>${txt}</span>`;
-}
 function dueSummary() {
   const t = dayNum(); let due = 0, gdue = 0;
   for (const [k, s] of Object.entries(S.srs)) if (s.d <= t) { if (k.startsWith("g:")) gdue++; else if (item(k)) due++; }
@@ -1001,7 +1023,7 @@ VIEWS.today = () => {
   const topicsM = DATA.grammar.filter(t => S.grammar[t.id] && S.grammar[t.id].m).length;
   const dlgDone = DATA.dialogs.filter(d => S.dialogs[d.id]).length;
   const errs = Object.entries(S.errors).sort((a, b) => b[1].n - a[1].n).slice(0, 4);
-  const onboard = !S.onboarded ? `
+  const onboard = !S.onboarded && syncWaiting() ? `<section class="panel stack"><div><div class="label">Tu progreso</div><h2>Cargando tu progreso…</h2></div><p class="muted small">Un momento: estoy trayendo lo que tienes guardado en tu cuenta.</p></section>` : !S.onboarded ? `
     <section class="panel stack">
       <div><div class="label">Antes de empezar</div><h2>¿En qué parada te subes?</h2></div>
       <p class="muted small">Si ya tienes base, salta las paradas que dominas. Siempre podrás volver a cualquier unidad.</p>
@@ -1023,7 +1045,7 @@ VIEWS.today = () => {
       <div class="brand-row">${logo("logo today-logo")}<div class="grow"><div class="label">${IT_DAYS[now.getDay()]} ${now.getDate()} ${IT_MONTHS[now.getMonth()]}</div><h1>${greeting()}${S.settings.name ? ", " + esc(S.settings.name) : ""}!</h1></div></div>
       <button class="icon-btn" data-a="settings" aria-label="Ajustes">${IC.gear}</button>
     </div>
-    ${onboard}
+    ${syncBanner()}${onboard}
     <section class="board" data-l="${u.lvl}" style="--lc:${lv.c}" aria-label="Panel de salidas">
       <div class="bar" style="background:${lv.c}"></div>
       <div class="board-head"><span class="rbadge" style="--rc:${RC(u.route)}">${u.route.num}</span><span class="label">${esc(u.route.name)} · ${allDone ? "Capolinea" : "Prossima fermata"}</span>
@@ -1325,7 +1347,7 @@ VIEWS.vocab = () => {
         const ks = wordKeys(b * 50, 50); const mm = ks.filter(k => mastery(k) === 2).length; const seen = ks.filter(k => S.srs[k]).length;
         return `<button class="block" data-a="block" data-v="${b}"><b>${b * 50 + 1}–${b * 50 + 50}</b><div class="small muted it" style="margin:2px 0 8px">${esc(DATA.words[b * 50][0])}, ${esc(DATA.words[b * 50 + 1][0])}…</div><div class="prog"><i style="width:${mm * 2}%"></i></div><div class="small muted num" style="margin-top:4px">${mm} dominadas · ${seen} vistas</div></button>`; }).join("")}</div>`}`;
   } else {
-    const ks = S.custom.map((_, i) => "u:" + i);
+    const ks = S.custom.map(c => "u:" + c.id);
     body = `<section class="panel stack"><h3>Añadir tarjeta</h3>
       <div class="field"><label for="cu-it">Italiano</label><input id="cu-it" placeholder="Ej.: in bocca al lupo" autocomplete="off"></div>
       <div class="field"><label for="cu-es">Español</label><input id="cu-es" placeholder="Ej.: mucha suerte" autocomplete="off"></div>
@@ -1403,7 +1425,7 @@ const aiDeckKeys = id => { const d = S.aiDecks.find(x => x.id === id); return d 
 function vocabPool(key) {
   if (key.startsWith("c:")) return deckKeys(key.split(":")[1]);
   if (key.startsWith("a:")) { const ks = aiDeckKeys(key.split(":")[1]); return ks.length >= 4 ? ks : ks.concat(wordKeys(0, 200)); }
-  if (key.startsWith("u:")) return S.custom.length >= 4 ? S.custom.map((_, i) => "u:" + i) : wordKeys(0, 200);
+  if (key.startsWith("u:")) return S.custom.length >= 4 ? S.custom.map(c => "u:" + c.id) : wordKeys(0, 200);
   const i = +key.split(":")[1]; const b = Math.floor(i / 50) * 50; return wordKeys(b, 50);
 }
 function mcOptions(key, dir) {
@@ -1607,13 +1629,13 @@ function finishQ(ok, sol, x, note = "") {
   if (ek) {
     if (ok < .999 && !q.retry) {
       const label = q.key ? (q.type === "mc" && q.dir === "it-es" ? "*" + item(q.key).it + "*" : item(q.key).es) : (q.ex.q || q.ex.es || q.ex.title);
-      const e = S.errors[ek] || (S.errors[ek] = {n:0}); e.n++; e.d = dayNum(); e.t = label; e.s = stripTags(sol);
+      const e = S.errors[ek] || (S.errors[ek] = {n:0}); e.n++; e.d = dayNum(); e.ts = Date.now(); e.t = label; e.s = stripTags(sol);
       if (s.requeue && !q.retry && q.type !== "g") s.qs.push(Object.assign({}, q, {retry:true, opts:q.opts && shuffle(q.opts)}));
-    } else if (ok >= .999 && S.errors[ek] && s.kind === "errors") { if (--S.errors[ek].n <= 0) delete S.errors[ek]; }
+    } else if (ok >= .999 && S.errors[ek] && s.kind === "errors") { const e = S.errors[ek]; e.ts = Date.now(); if (--e.n <= 0) { delete S.errors[ek]; S.errorsFix = Object.assign({}, S.errorsFix, {[ek]: Date.now()}); } }
     const keys = Object.keys(S.errors); if (keys.length > 80) keys.sort((a, b) => S.errors[a].d - S.errors[b].d).slice(0, keys.length - 80).forEach(k => delete S.errors[k]);
   }
   if (ok >= .999) s.xp += 2;
-  saveLocal();
+  save();
   if (q.type === "mc" || (q.type === "g" && q.ex.t === "mc")) { if (ok >= .999 && S.settings.autoSpeak && q.key) say(item(q.key).it); }
   render();
 }
@@ -1716,7 +1738,7 @@ function studyKeys(kind, id) {
   if (kind === "deck") return deckKeys(id);
   if (kind === "block") return wordKeys(+id * 50, 50);
   if (kind === "ai") return aiDeckKeys(id);
-  return S.custom.map((_, i) => "u:" + i);
+  return S.custom.map(c => "u:" + c.id);
 }
 function startStudy(kind, id, mode) {
   const keys = studyKeys(kind, id); const title = kind === "deck" ? DECK[id].title : kind === "block" ? `Palabras ${id * 50 + 1}–${id * 50 + 50}` : kind === "ai" ? (S.aiDecks.find(x => x.id === id) || {}).title || "Mazo" : "Mis tarjetas";
@@ -1945,7 +1967,7 @@ ${transcript || "(todavía nada)"}`;
     AI.sug = Array.isArray(r.sugerencias) ? r.sugerencias.slice(0, 2).map(String) : [];
     if (AI.goal) { AI.prog = clamp(Math.round(+r.progreso || 0), 0, 100); if (r.conseguido === true && !AI.won) { AI.won = true; AI.prog = 100; sfx("change"); addXP(20); toast("¡Objetivo conseguido!"); } }
     if (S.settings.autoSpeak) say(r.it);
-    addXP(3); saveLocal();
+    addXP(3); save();
   } catch (e) {
     AI.err = aiErrText(e);
     if (userText) { AI.log.pop(); AI.retry = userText; }
@@ -2510,7 +2532,7 @@ function pronRec() {
   PRON.rec = rec; PRON.listening = true; PRON.said = ""; PRON.res = null; PRON.err = ""; render();
   rec.onresult = e => { PRON.said = [...e.results].map(r => r[0].transcript).join(" "); render(); };
   rec.onerror = e => { PRON.err = e.error === "not-allowed" ? "No hay permiso para usar el micrófono. Actívalo en los ajustes del navegador." : e.error === "no-speech" ? "No te he oído. Acércate al micrófono y vuelve a intentarlo." : "No se ha podido reconocer la voz."; };
-  rec.onend = () => { PRON.listening = false; if (PRON.said) { const d = wordDiff(PRON.said, PRON.s[0]); PRON.res = d; logStat("pron", d.ok >= .85 ? 1 : d.ok); if (d.ok >= .85) { sfx("ok"); addXP(3); } else sfx("bad"); saveLocal(); } render(); };
+  rec.onend = () => { PRON.listening = false; if (PRON.said) { const d = wordDiff(PRON.said, PRON.s[0]); PRON.res = d; logStat("pron", d.ok >= .85 ? 1 : d.ok); if (d.ok >= .85) { sfx("ok"); addXP(3); } else sfx("bad"); save(); } render(); };
   try { rec.start(); } catch { PRON.listening = false; PRON.err = "No se ha podido iniciar el micrófono."; render(); }
 }
 
@@ -2530,54 +2552,318 @@ function openSettings() {
     <label class="row"><input type="checkbox" id="st-unlock" ${s.unlockAll ? "checked" : ""}> Desbloquear todas las paradas</label>
     <button class="btn primary" data-a="saveSettings">Guardar</button>
     <hr style="border:0;border-top:1px solid var(--line);width:100%">
-    <div class="stack" style="gap:8px"><h3>Copia de seguridad</h3><p class="small muted">${SYNC.status === "synced" ? "Tu progreso se sincroniza solo entre tus dispositivos al abrir esta página con tu cuenta. " : ""}También puedes copiar el progreso como texto y pegarlo en otro dispositivo.</p>
+    <div class="stack" style="gap:10px"><h3>Tu progreso</h3><div>${syncBadge()}</div>
+      <p class="small muted">${SYNC.mode === "local" ? "Esta versión (la web de GitHub) guarda solo en este navegador. Para que tu progreso esté siempre en tu cuenta y sea el mismo en todos tus dispositivos, usa la app en Claude, en el móvil y en el ordenador." : "Se guarda solo en tu cuenta cada vez que respondes. Entra siempre por esta app de Claude, en el móvil y en el ordenador, y verás el mismo progreso en todos."}</p>
+      ${SYNC.mode === "local" ? `<a class="btn sm primary" href="${CLAUDE_URL}" target="_blank" rel="noopener" style="align-self:flex-start">Abrir la app en Claude</a>` : ""}
+      ${SYNC.mode === "account" && syncReady() ? `<h3>Copias de seguridad</h3><p class="small muted">Cada día que usas la app se guarda una copia en tu cuenta, y se conservan las 30 últimas. Restaurar te devuelve a ese punto; antes se guarda una copia de cómo estás ahora, por si te arrepientes.</p><div id="bk-list">${backupsHTML()}</div>` : ""}
+      <h3>Pasar el progreso a mano</h3><p class="small muted">«Copiar progreso» copia un texto con todo lo que has hecho. «Pegar progreso» lo suma a lo que ya tienes aquí: no borra nada.</p>
       <div class="modes"><button class="btn sm" data-a="exportState">Copiar progreso</button><button class="btn sm" data-a="importOpen">Pegar progreso</button></div>
-      <div id="imp" hidden class="stack" style="gap:8px"><div class="field"><label for="imp-t">Pega aquí el texto copiado</label><textarea id="imp-t"></textarea></div><button class="btn sm" data-a="importDo">Importar</button></div></div>
-    <div class="stack" style="gap:8px"><h3>Empezar de cero</h3><button class="btn sm" data-a="resetArm" id="reset-btn">Borrar todo el progreso</button></div>`);
+      <div id="imp" hidden class="stack" style="gap:8px"><div class="field"><label for="imp-t">Pega aquí el texto copiado</label><textarea id="imp-t"></textarea></div><button class="btn sm" data-a="importDo">Sumar este progreso</button></div></div>
+    <div class="stack" style="gap:8px"><h3>Empezar de cero</h3><p class="small muted">Borra todo tu progreso en todos tus dispositivos. Antes se guarda una copia que podrás restaurar.</p><button class="btn sm" data-a="resetArm" id="reset-btn">Borrar todo el progreso</button></div>`);
+  loadBackups();
 }
 
-/* ---------- Sincronización entre dispositivos ---------- */
-const SYNC = {ref:null, status:"local", busy:false, pending:false};
-let syncT;
-function scheduleSync() { if (!SYNC.ref) return; clearTimeout(syncT); syncT = setTimeout(push, 2500); }
-function updateSyncBadge() { const b = $("#sync"); if (b) b.outerHTML = syncBadge(); }
-async function push() {
-  if (!SYNC.ref) return;
-  if (SYNC.busy) { SYNC.pending = true; return; }
-  SYNC.busy = true;
-  try { await SYNC.ref.set({json:JSON.stringify(S), updatedAt:S.updatedAt || Date.now(), v:1}); SYNC.status = "synced"; }
-  catch (e) { SYNC.status = "error"; }
-  SYNC.busy = false; updateSyncBadge();
-  if (SYNC.pending) { SYNC.pending = false; push(); }
+/* ---------- Guardado y sincronización (v2) ----------
+   Una sola fuente de verdad: tu cuenta (la base de datos del artefacto de Claude).
+   Nunca se reemplaza un progreso por otro: siempre se FUSIONAN (mergeState), campo a campo.
+   Documentos, todos privados de cada persona (data/users/<id>/…):
+     p2               todo el progreso menos las tarjetas
+     s2               las tarjetas de repaso (srs)
+     bk-AAAA-MM-DD    copia de seguridad diaria (y bks-… con sus tarjetas); se guardan las 30 últimas
+     progress         el documento antiguo (v1): se lee y se fusiona, pero ya no se escribe nunca.
+   Un progreso solo puede «retroceder» a propósito (restaurar una copia o borrar todo):
+   eso sube `epoch`, y el estado con el epoch más alto gana entero. */
+const CLAUDE_URL = "https://claude.ai/artifact/UrNjTUohVbEdg37QAAJQNg";
+const SYNC = {mode: window.claude && typeof window.claude.use === "function" ? "connecting" : "local",
+  status: "connecting", db: null, uid: null, ref: {}, ready: {p: false, s: false}, remote: {p: null, s: null},
+  legacy: null, sent: {p: null, s: null}, lastAt: 0, busy: false, again: false, retry: 0, pt: 0, rt: 0,
+  firstWrite: 0, bkDone: false, err: "", boot: Date.now(), unsub: [], subTries: 0};
+
+/* --- Fusión --- */
+const clone = x => x === undefined ? undefined : JSON.parse(JSON.stringify(x));
+// Copia con las claves ordenadas: así dos fusiones iguales dan exactamente el mismo texto
+const canon = x => Array.isArray(x) ? x.map(canon) : (x && typeof x === "object") ? Object.fromEntries(Object.keys(x).sort().filter(k => x[k] !== undefined).map(k => [k, canon(x[k])])) : x;
+const jstr = x => JSON.stringify(x === undefined ? null : x);
+const jcmp = (a, b) => { const x = jstr(a), y = jstr(b); return x === y ? 0 : x > y ? 1 : -1; };
+const isObj = x => !!x && typeof x === "object" && !Array.isArray(x);
+// Fusión «monótona»: números → máximo; booleanos → o; objetos → unión de claves; listas de números → máximo por posición.
+function gmax(a, b) {
+  if (a === undefined || a === null) return canon(b);
+  if (b === undefined || b === null) return canon(a);
+  if (typeof a === "number" && typeof b === "number") return Math.max(a, b);
+  if (typeof a === "boolean" && typeof b === "boolean") return a || b;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length === b.length && a.every(x => typeof x === "number") && b.every(x => typeof x === "number")) return a.map((x, i) => Math.max(x, b[i]));
+    return canon(jcmp(a, b) >= 0 ? a : b);
+  }
+  if (isObj(a) && isObj(b)) { const o = {}; for (const k of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()) o[k] = gmax(a[k], b[k]); return o; }
+  return canon(jcmp(a, b) >= 0 ? a : b);
 }
-async function pull() {
-  if (!SYNC.ref) return;
+function mapMerge(a, b, pick) {
+  a = isObj(a) ? a : {}; b = isObj(b) ? b : {}; const o = {};
+  for (const k of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()) o[k] = canon(k in a && k in b ? pick(a[k], b[k]) : (k in a ? a[k] : b[k]));
+  return o;
+}
+const rankPick = rank => (a, b) => { const x = rank(a), y = rank(b); for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] > y[i] ? a : b; return jcmp(a, b) >= 0 ? a : b; };
+// Tarjeta: gana la del repaso más reciente (t); en datos antiguos sin t, la que lleva más repasos y vence más tarde.
+const pickSrs = rankPick(s => [+s.t || 0, +s.r || 0, +s.d || 0, +s.i || 0, +s.l || 0]);
+const errTs = e => +e.ts || (+e.d || 0) * 864e5;
+const pickErr = rankPick(e => [errTs(e), +e.n || 0]);
+// Listas con borrado (tarjetas propias, mazos de Claude): unión por id; un borrado gana si es posterior a la creación.
+function listMerge(a, b, del, at) {
+  const m = {};
+  for (const x of [].concat(Array.isArray(a) ? a : [], Array.isArray(b) ? b : [])) {
+    if (!x || x.id === undefined) continue;
+    const k = String(x.id); m[k] = m[k] ? (at(x) !== at(m[k]) ? (at(x) > at(m[k]) ? x : m[k]) : (jcmp(x, m[k]) >= 0 ? x : m[k])) : x;
+  }
+  return Object.values(m).filter(x => !(del[x.id] >= at(x))).sort((x, y) => at(x) - at(y) || (String(x.id) > String(y.id) ? 1 : -1)).map(clone);
+}
+const sumVals = o => Object.values(o || {}).reduce((n, v) => n + (+v || 0), 0);
+const PREFS = ["settings", "vpref", "placed", "diaryDraft", "aiErr", "fir"];
+function mergeState(a, b) {
+  a = migrate(JSON.parse(jstr(a))); b = migrate(JSON.parse(jstr(b)));
+  const ea = +a.epoch || 0, eb = +b.epoch || 0;
+  if (ea !== eb) return canon(ea > eb ? a : b);
+  const ua = +a.updatedAt || 0, ub = +b.updatedAt || 0;
+  const newer = ua !== ub ? (ua > ub ? a : b) : (jcmp(a, b) >= 0 ? a : b);
+  const o = {};
+  for (const k of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()) o[k] = PREFS.includes(k) ? canon(newer[k] !== undefined ? newer[k] : (a[k] !== undefined ? a[k] : b[k])) : gmax(a[k], b[k]);
+  o.v = Math.max(+a.v || 1, +b.v || 1); o.epoch = ea; o.updatedAt = Math.max(ua, ub);
+  o.onboarded = !!(a.onboarded || b.onboarded);
+  o.srs = mapMerge(a.srs, b.srs, pickSrs);
+  const nt = [a.newToday, b.newToday].filter(isObj);
+  o.newToday = nt.length < 2 ? canon(nt[0] || null) : (nt[0].d !== nt[1].d ? canon(nt[0].d > nt[1].d ? nt[0] : nt[1]) : {d: nt[0].d, n: Math.max(+nt[0].n || 0, +nt[1].n || 0)});
+  // XP exacta aunque estudies el mismo día en dos dispositivos: cada dispositivo lleva su propio contador (dx)
+  o.dx = gmax(a.dx || {}, b.dx || {});
+  const old = dayKey(dayNum() - 60);
+  for (const dv of Object.keys(o.dx)) { for (const d of Object.keys(o.dx[dv])) if (d < old) delete o.dx[dv][d]; if (!Object.keys(o.dx[dv]).length) delete o.dx[dv]; }
+  o.days = gmax(a.days || {}, b.days || {});
+  for (const dv of Object.keys(o.dx)) for (const [d, n] of Object.entries(o.dx[dv])) o.days[d] = o.days[d] || 0;
+  for (const d of Object.keys(o.days)) { let s = 0; for (const dv of Object.keys(o.dx)) s += +o.dx[dv][d] || 0; o.days[d] = Math.max(o.days[d], s); }
+  o.days = Object.fromEntries(Object.keys(o.days).sort().map(k => [k, o.days[k]]));
+  o.xp = Math.max(+a.xp || 0, +b.xp || 0, sumVals(o.days));
+  o.customDel = gmax(a.customDel || {}, b.customDel || {});
+  o.custom = listMerge(a.custom, b.custom, o.customDel, c => +c.at || 0);
+  o.aiDecksDel = gmax(a.aiDecksDel || {}, b.aiDecksDel || {});
+  o.aiDecks = listMerge(a.aiDecks, b.aiDecks, o.aiDecksDel, d => +d.at || parseInt(d.id, 36) || 0);
+  o.errorsFix = gmax(a.errorsFix || {}, b.errorsFix || {});
+  const fk = Object.keys(o.errorsFix); if (fk.length > 300) fk.sort((x, y) => o.errorsFix[x] - o.errorsFix[y] || (x > y ? 1 : -1)).slice(0, fk.length - 300).forEach(k => delete o.errorsFix[k]);
+  const er = mapMerge(a.errors, b.errors, pickErr);
+  for (const k of Object.keys(er)) if (!(+er[k].n > 0) || o.errorsFix[k] >= errTs(er[k])) delete er[k];
+  const ek = Object.keys(er); if (ek.length > 80) ek.sort((x, y) => errTs(er[x]) - errTs(er[y]) || (x > y ? 1 : -1)).slice(0, ek.length - 80).forEach(k => delete er[k]);
+  o.errors = er;
+  const reps = {}; for (const r of [].concat(a.aiReports || [], b.aiReports || [])) reps[jstr(r)] = r;
+  o.aiReports = Object.keys(reps).sort((x, y) => (String(reps[x].d || "") > String(reps[y].d || "") ? 1 : String(reps[x].d || "") < String(reps[y].d || "") ? -1 : x > y ? 1 : -1)).slice(-10).map(k => canon(reps[k]));
+  const dia = {}; for (const e of [].concat(a.diary || [], b.diary || [])) { if (!e || !e.d) continue; const c = dia[e.d]; dia[e.d] = !c ? e : (!!e.res !== !!c.res ? (e.res ? e : c) : (jcmp(e, c) >= 0 ? e : c)); }
+  o.diary = Object.keys(dia).sort().slice(-40).map(k => canon(dia[k]));
+  return Object.fromEntries(Object.keys(o).sort().map(k => [k, o[k]]));
+}
+// Una medida del progreso, solo para comprobar que nunca se sube algo con menos progreso que la nube.
+const progressScore = s => (+s.xp || 0) + 10 * Object.values(s.units || {}).filter(u => u && u.done).length + Object.keys(s.srs || {}).length;
+const coreOf = s => { const c = Object.assign({}, s); delete c.srs; return c; };
+
+/* --- Estado del guardado (lo que ve la persona) --- */
+function ago(ms) {
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 10) return "ahora mismo"; if (s < 60) return `hace ${s} s`;
+  const m = Math.round(s / 60); if (m < 60) return `hace ${m} min`;
+  const h = Math.round(m / 60); return h < 24 ? `hace ${h} h` : `hace ${Math.round(h / 24)} d`;
+}
+const syncReady = () => SYNC.ready.p && SYNC.ready.s;
+const syncDirty = () => syncReady() && (jstr(coreOf(S)) !== SYNC.sent.p || jstr(S.srs) !== SYNC.sent.s);
+const syncWaiting = () => SYNC.mode === "connecting" && !syncReady() && Date.now() - SYNC.boot < 9000;
+function syncInfo() {
+  if (SYNC.mode === "local") return {k: "warn", t: "Solo en este navegador: no se sincroniza"};
+  if (SYNC.mode === "noaccount") return {k: "warn", t: "Sin conexión con tu cuenta: solo en este dispositivo"};
+  if (!syncReady()) return Date.now() - SYNC.boot < 10000 ? {k: "wait", t: "Conectando con tu cuenta…"} : {k: "warn", t: "No se pudo conectar con tu cuenta: guardado aquí, se subirá al conectar"};
+  if (!navigator.onLine || SYNC.status === "offline") return {k: "wait", t: "Sin conexión: guardado aquí, se subirá al volver"};
+  if (SYNC.status === "error") return {k: "warn", t: "No se pudo subir: guardado aquí, reintentando…"};
+  if (SYNC.busy || syncDirty()) return {k: "wait", t: "Guardando en tu cuenta…"};
+  return {k: "on", t: `Guardado en tu cuenta · ${ago(SYNC.lastAt || Date.now())}`};
+}
+function syncBadge() { const i = syncInfo(); return `<span class="sync ${i.k}" id="sync" role="status"><i></i>${esc(i.t)}</span>`; }
+function updateSyncBadge() { const b = $("#sync"); if (b) b.outerHTML = syncBadge(); const w = $("#sync-warn"); if (w) w.outerHTML = syncBanner(); }
+function syncBanner() {
+  const i = syncInfo();
+  if (SYNC.mode === "local") return `<section class="panel stack sync-warn" id="sync-warn"><div><div class="label">Tu progreso</div><h3>Esta versión guarda solo en este navegador</h3></div>
+    <p class="small">Si entras desde otro dispositivo o desde la app de Claude, no verás lo que hagas aquí. Para que se guarde siempre en tu cuenta, usa la app en Claude, en el móvil y en el ordenador.</p>
+    <div class="modes"><a class="btn sm primary" href="${CLAUDE_URL}" target="_blank" rel="noopener">Abrir la app en Claude</a><button class="btn sm" data-a="exportState">Copiar mi progreso</button></div>
+    <p class="small muted">Para llevarte lo que hayas hecho aquí: «Copiar mi progreso» y, en la app de Claude, Ajustes → Tu progreso → «Pegar progreso». Se suma a lo que ya tengas, no lo reemplaza.</p></section>`;
+  if (i.k === "warn" && SYNC.mode !== "local") return `<section class="panel stack sync-warn" id="sync-warn"><div><div class="label">Tu progreso</div><h3>${esc(i.t)}</h3></div><p class="small">No pierdes nada: se guarda en este dispositivo y se sumará a tu cuenta en cuanto vuelva la conexión.</p></section>`;
+  return `<div id="sync-warn" hidden></div>`;
+}
+function setStatus(s) { SYNC.status = s; updateSyncBadge(); }
+
+/* --- Subida --- */
+function schedulePush(ms = 1500) {
+  if (SYNC.mode !== "connecting" && SYNC.mode !== "account") return;
+  updateSyncBadge();
+  if (!syncReady()) return;
+  const now = Date.now(); if (!SYNC.firstWrite) SYNC.firstWrite = now;
+  clearTimeout(SYNC.pt);
+  // Espera corta tras el último cambio, pero nunca más de 6 s desde el primero sin subir
+  SYNC.pt = setTimeout(push, Math.max(0, Math.min(ms, SYNC.firstWrite + 6000 - now)));
+}
+function scheduleRetry() {
+  clearTimeout(SYNC.rt);
+  const d = [3, 10, 30, 60, 120][Math.min(SYNC.retry++, 4)] * 1000;
+  SYNC.rt = setTimeout(() => push(), d);
+}
+async function push() {
+  if (SYNC.mode !== "account" || !syncReady()) return;
+  if (SYNC.busy) { SYNC.again = true; return; }
+  clearTimeout(SYNC.pt); SYNC.firstWrite = 0;
+  if (!navigator.onLine) { setStatus("offline"); return; }
+  integrate();
+  const cj = jstr(coreOf(S)), sj = jstr(S.srs);
+  if (cj === SYNC.sent.p && sj === SYNC.sent.s) { SYNC.lastAt = SYNC.lastAt || Date.now(); setStatus("synced"); maybeBackup(); return; }
+  // Seguro: con el mismo epoch, nunca se sube menos progreso del que hay en la nube
+  const R = remoteState();
+  if (R && (+R.epoch || 0) === (+S.epoch || 0) && progressScore(S) < progressScore(R)) { SYNC.err = "guard"; setStatus("error"); return; }
+  SYNC.busy = true; setStatus("pending");
   try {
-    const snap = await SYNC.ref.get();
-    if (snap.exists) {
-      const d = snap.data() || {}; const rAt = +d.updatedAt || 0;
-      if (rAt > (S.updatedAt || 0)) {
-        S = migrate(JSON.parse(d.json)); saveLocal(); applyPrefs();
-        if (!SES && VIEW.name !== "dialog" && VIEW.name !== "ai") render();
-      } else if (rAt < (S.updatedAt || 0)) push();
-    } else if (S.updatedAt) push();
-    SYNC.status = "synced";
-  } catch (e) { SYNC.status = "error"; }
+    const meta = {epoch: +S.epoch || 0, updatedAt: +S.updatedAt || Date.now(), v: 2};
+    if (sj !== SYNC.sent.s) { if (sj.length > 250000) throw {code: "too_large"}; await SYNC.ref.s.set(Object.assign({json: sj, n: Object.keys(S.srs).length}, meta)); SYNC.sent.s = sj; }
+    if (cj !== SYNC.sent.p) { if (cj.length > 250000) throw {code: "too_large"}; await SYNC.ref.p.set(Object.assign({json: cj, score: progressScore(S), xp: +S.xp || 0}, meta)); SYNC.sent.p = cj; }
+    SYNC.lastAt = Date.now(); SYNC.retry = 0; SYNC.err = ""; SYNC.busy = false; setStatus("synced");
+    maybeBackup();
+  } catch (e) {
+    SYNC.busy = false; SYNC.err = (e && e.code) || "error";
+    if (SYNC.err === "revoked" || SYNC.err === "not_granted" || SYNC.err === "capability_disabled" || SYNC.err === "capability_removed") { SYNC.mode = "noaccount"; setStatus("error"); return; }
+    setStatus(navigator.onLine ? "error" : "offline"); scheduleRetry();
+  }
+  if (SYNC.again) { SYNC.again = false; push(); }
+}
+
+/* --- Bajada y fusión --- */
+function parseDoc(d) { try { return d && typeof d.json === "string" ? JSON.parse(d.json) : null; } catch { return null; } }
+function remoteState() {
+  const p = SYNC.remote.p, s = SYNC.remote.s;
+  const core = parseDoc(p), srs = parseDoc(s);
+  if (!core && !srs) return null;
+  const R = core ? core : {};
+  R.epoch = p ? +p.epoch || 0 : (s ? +s.epoch || 0 : 0);
+  R.srs = srs && (+s.epoch || 0) === R.epoch ? srs : (core ? undefined : {});
+  if (!core) R.updatedAt = 0;
+  return R;
+}
+function applyMerged(M) {
+  if (jstr(M) === jstr(S)) return false;
+  S = M; saveLocal(); applyPrefs();
+  if (!SES && VIEW.name !== "dialog" && VIEW.name !== "ai" && !document.querySelector("#main input:focus, #main textarea:focus, #main select:focus")) render();
+  return true;
+}
+function integrateChanged() {
+  let M = S;
+  if (SYNC.legacy) M = mergeState(M, Object.assign({}, SYNC.legacy, {epoch: 0}));
+  const R = remoteState(); if (R) M = mergeState(M, R);
+  return applyMerged(M);
+}
+function integrate() { integrateChanged(); }
+function onRemote(which, snap) {
+  const d = snap.exists ? snap.data() : null; const md = snap.metadata || {};
+  SYNC.remote[which] = d ? Object.assign({}, d) : null;
+  let first = false;
+  if (!md.fromCache) {
+    if (!SYNC.ready[which]) { SYNC.ready[which] = true; first = true; SYNC.sent[which] = d && typeof d.json === "string" ? d.json : jstr(null); }
+    else if (!md.hasPendingWrites && d && typeof d.json === "string") SYNC.sent[which] = d.json;
+  }
+  const changed = integrateChanged();
+  if (syncReady()) {
+    if (SYNC.mode === "connecting") SYNC.mode = "account";
+    if (!SYNC.lastAt) SYNC.lastAt = Date.now();
+    if (first && !changed && !SES && VIEW.name === "today") render();
+    schedulePush(300);
+  }
   updateSyncBadge();
 }
+function subscribe() {
+  SYNC.unsub.forEach(f => { try { f(); } catch {} }); SYNC.unsub = [];
+  for (const w of ["p", "s"]) {
+    if (typeof SYNC.ref[w].onSnapshot !== "function") {   // por si el entorno no ofrece suscripción: lectura cada 20 s
+      let dead = false; const poll = () => { if (dead) return; SYNC.ref[w].get().then(snap => onRemote(w, snap), () => setStatus("error")).finally(() => setTimeout(poll, 20000)); };
+      poll(); SYNC.unsub.push(() => { dead = true; }); continue;
+    }
+    SYNC.unsub.push(SYNC.ref[w].onSnapshot(snap => onRemote(w, snap), e => {
+      const c = (e && e.code) || "unavailable";
+      if (c === "revoked" || c === "not_granted" || c === "capability_disabled" || c === "capability_removed" || c === "invalid_argument") { SYNC.mode = "noaccount"; setStatus("error"); return; }
+      setStatus("error"); setTimeout(subscribe, Math.min(120, 5 * ++SYNC.subTries) * 1000);
+    }));
+  }
+}
 async function initCapabilities() {
-  if (!window.claude || typeof window.claude.use !== "function") return;
+  if (SYNC.mode === "local") { updateSyncBadge(); return; }
   claude.use("sample").then(s => { SAMPLE = s; AI_NONE = !s; if (!s && VIEW.name === "practice") render(); const c = $("#ai-card"); if (c && s) c.hidden = false;
     if (s && !SES && ["practice", "diary", "aiReview", "deckGen", "talk"].includes(VIEW.name)) render(); }).catch(() => {});
+  setTimeout(updateSyncBadge, 10200);
+  setTimeout(() => { if (!S.onboarded && !syncReady() && !SES && VIEW.name === "today") render(); }, 9200);
   try {
     const [db, user] = await Promise.all([claude.use("db"), claude.use("user")]);
-    if (!db || !user) return;
-    const id = await user.id(); if (!id) return;
-    SYNC.ref = db.doc("data/users/" + id + "/progress");
-    await pull();
-    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") pull(); });
-  } catch {}
+    if (!db || !user) { SYNC.mode = "noaccount"; updateSyncBadge(); if (!S.onboarded) render(); return; }
+    const id = await user.id(); if (!id) { SYNC.mode = "noaccount"; updateSyncBadge(); if (!S.onboarded) render(); return; }
+    SYNC.db = db; SYNC.uid = id;
+    const base = "data/users/" + id + "/";
+    SYNC.ref = {p: db.doc(base + "p2"), s: db.doc(base + "s2"), legacy: db.doc(base + "progress")};
+    SYNC.ref.legacy.get().then(snap => { const d = snap.exists ? parseDoc(snap.data()) : null; if (d) { SYNC.legacy = d; integrate(); if (syncReady()) schedulePush(300); } }).catch(() => {});
+    subscribe();
+  } catch { SYNC.mode = "noaccount"; updateSyncBadge(); }
 }
+// Al ocultar o cerrar la página, se sube lo pendiente sin esperar
+function flushNow() { if (SYNC.mode === "account" && syncDirty()) push(); }
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushNow(); else updateSyncBadge(); });
+window.addEventListener("pagehide", flushNow);
+window.addEventListener("online", () => { SYNC.retry = 0; setStatus("pending"); push(); });
+window.addEventListener("offline", () => setStatus("offline"));
+setInterval(() => { if (document.visibilityState === "visible") updateSyncBadge(); }, 15000);
+
+/* --- Copias de seguridad diarias en tu cuenta --- */
+const bkCol = () => SYNC.db.collection("data/users/" + SYNC.uid);
+async function writeBackup(id, label) {
+  const c = jstr(coreOf(S)), s = jstr(S.srs);
+  const meta = {at: Date.now(), day: dayKey(), label: label || "", xp: +S.xp || 0, done: Object.values(S.units || {}).filter(u => u && u.done).length, cards: Object.keys(S.srs || {}).length, epoch: +S.epoch || 0};
+  await bkCol().doc("bks-" + id).set(Object.assign({kind: "bks", json: s}, meta));
+  await bkCol().doc("bk-" + id).set(Object.assign({kind: "bk", json: c}, meta));
+}
+async function maybeBackup() {
+  if (SYNC.bkDone || SYNC.mode !== "account" || !syncReady()) return;
+  SYNC.bkDone = true;
+  try {
+    const today = dayKey();
+    const snap = await bkCol().doc("bk-" + today).get();
+    if (!snap.exists) await writeBackup(today);
+    else { const d = snap.data() || {}; if ((+d.xp || 0) < (+S.xp || 0) || (+d.done || 0) < Object.values(S.units).filter(u => u && u.done).length) await writeBackup(today); }
+    const all = await bkCol().where("kind", "==", "bk").get();
+    const ids = all.docs.map(d => [d.id, +(d.data() || {}).at || 0]).sort((x, y) => x[1] - y[1] || (x[0] > y[0] ? 1 : -1)).map(x => x[0]);
+    for (const id of ids.slice(0, Math.max(0, ids.length - 30))) { await bkCol().doc(id).delete(); await bkCol().doc("bks-" + id.slice(3)).delete(); }
+  } catch { SYNC.bkDone = false; }
+}
+async function listBackups() {
+  const all = await bkCol().where("kind", "==", "bk").get();
+  return all.docs.map(d => Object.assign({id: d.id}, d.data())).sort((a, b) => (b.at || 0) - (a.at || 0));
+}
+async function restoreBackup(id) {
+  const c = await bkCol().doc(id).get(), s = await bkCol().doc("bks-" + id.slice(3)).get();
+  const core = c.exists ? parseDoc(c.data()) : null; if (!core) throw new Error("missing");
+  const srs = s.exists ? parseDoc(s.data()) : {};
+  await writeBackup("antes-de-restaurar-" + Date.now(), "Antes de restaurar");
+  const st = migrate(Object.assign(core, {srs: srs || {}}));
+  st.epoch = Date.now(); st.updatedAt = Date.now();
+  S = st; saveLocal(); applyPrefs(); SYNC.firstWrite = 0; await push();
+}
+const BK = {list: null, busy: false, err: false};
+async function loadBackups() {
+  if (SYNC.mode !== "account" || !syncReady()) return;
+  BK.busy = true; BK.err = false; const box = $("#bk-list"); if (box) box.innerHTML = `<p class="small muted">Cargando copias…</p>`;
+  try { BK.list = await listBackups(); } catch { BK.err = true; }
+  BK.busy = false; const b2 = $("#bk-list"); if (b2) b2.innerHTML = backupsHTML();
+}
+function backupsHTML() {
+  if (BK.err) return `<p class="small muted">No se pudieron cargar las copias. Prueba otra vez en un momento.</p>`;
+  if (!BK.list) return `<p class="small muted">Cargando copias…</p>`;
+  if (!BK.list.length) return `<p class="small muted">Todavía no hay copias. Se hace una cada día que uses la app.</p>`;
+  return `<div class="list">${BK.list.map(b => `<div class="li"><span class="grow"><b>${esc(b.label || fmtDay(b.day))}</b><br><span class="small muted">${esc(b.label ? fmtDay(b.day) + " · " : "")}${+b.xp || 0} XP · ${+b.done || 0} paradas · ${+b.cards || 0} tarjetas</span></span><button class="btn sm" data-a="bkRestore" data-v="${esc(b.id)}">Restaurar</button></div>`).join("")}</div>`;
+}
+function fmtDay(d) { if (!d) return ""; const [y, m, dd] = String(d).split("-").map(Number); const ES_M = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]; return `${dd} de ${ES_M[m - 1]} de ${y}`; }
 
 /* ---------- Eventos ---------- */
 let LOOK = null;
@@ -2587,32 +2873,32 @@ const A = {
   aiReviewGo: () => aiReviewGo(),
   axPick: el => { const q = SES.qs[SES.i]; if (SES.state && SES.state.done) return; const i = +el.dataset.v; SES.state = {pick:i}; const ok = q.a.some(a => norm(a) === norm(q.o[i])) ? 1 : 0; aiExDone(q, ok); finishQ(ok, esc(q.a[0]), q.x); },
   aiReport: () => aiReport(),
-  repAdd: el => { const r = S.aiReports[+el.dataset.v]; let n = 0; (r ? r.expr : []).forEach(x => { if (!S.custom.some(c => norm(c.it) === norm(x.it))) { S.custom.push({it:x.it, es:x.es}); n++; } }); save(); toast(n ? `${n} expresiones añadidas a «Mis tarjetas»` : "Ya estaban en tus tarjetas"); },
+  repAdd: el => { const r = S.aiReports[+el.dataset.v]; let n = 0; (r ? r.expr : []).forEach(x => { if (!S.custom.some(c => norm(c.it) === norm(x.it))) { pushCustom({it:x.it, es:x.es}); n++; } }); save(); toast(n ? `${n} expresiones añadidas a «Mis tarjetas»` : "Ya estaban en tus tarjetas"); },
   aiNew: () => { AI = null; STACK.length = 0; VIEW = {name:"talk"}; go("ai"); },
   aiMode: el => { AI = null; VIEW = {name:"ai", mode:el.dataset.v}; render(); },
   aiGoal: el => { const g = GOALS.find(x => x.id === el.dataset.v); AI = {started:true, p:g.p, sit:g.sit, goal:g, lvl:g.lvl, log:[], busy:false, showEs:false, sug:[], prog:0, won:false}; render(); aiTurn(""); },
   dgTopic: el => { $("#dg-t").value = el.dataset.v; },
   dgGo: () => deckGen(),
   dgDiscard: () => { DG.draft = null; render(); },
-  dgSave: () => { const d = DG.draft; if (!d) return; const id = Date.now().toString(36); S.aiDecks.push({id, title:d.title, lvl:d.lvl, cards:d.cards}); DG.draft = null; save(); go("aiDeck", {id}); toast("Mazo guardado en Palabras"); },
+  dgSave: () => { const d = DG.draft; if (!d) return; const id = Date.now().toString(36); S.aiDecks.push({id, at:Date.now(), title:d.title, lvl:d.lvl, cards:d.cards}); DG.draft = null; save(); go("aiDeck", {id}); toast("Mazo guardado en Palabras"); },
   aiDeck: el => go("aiDeck", {id:el.dataset.v}),
   aiDeckDel: el => { if (!el.dataset.armed) { el.dataset.armed = "1"; el.textContent = "Toca otra vez para borrarlo"; el.style.color = "var(--bad)"; return; }
-    const id = el.dataset.v; S.aiDecks = S.aiDecks.filter(x => x.id !== id); for (const k of Object.keys(S.srs)) if (k.startsWith(`a:${id}:`)) delete S.srs[k]; save(); back(); toast("Mazo borrado"); },
+    const id = el.dataset.v; S.aiDecks = S.aiDecks.filter(x => x.id !== id); S.aiDecksDel = Object.assign({}, S.aiDecksDel, {[id]: Date.now()}); for (const k of Object.keys(S.srs)) if (k.startsWith(`a:${id}:`)) delete S.srs[k]; save(); back(); toast("Mazo borrado"); },
   pronRec: () => pronRec(),
   pronNext: () => { pronNext(); render(); },
   // Fase 2
   go: el => go(el.dataset.v),
   vtog: el => { const p = Object.assign({}, vprefs()); const k = el.dataset.k, v = el.dataset.v; const arr = p[k].slice(); const i = arr.indexOf(v);
-    if (i >= 0) { if (arr.length > 1) arr.splice(i, 1); } else arr.push(v); p[k] = arr; S.vpref = p; saveLocal(); render(); },
+    if (i >= 0) { if (arr.length > 1) arr.splice(i, 1); } else arr.push(v); p[k] = arr; S.vpref = p; save(); render(); },
   vstart: () => { const p = Object.assign({}, vprefs(), {n:+$("#v-n").value}); S.vpref = p; save();
     startSession("Verbos · " + p.t.map(t => TENSES[t]).join(", "), conjQs(p), {color:"var(--m5)", onDone: pct => ({msg:`${Math.round(pct * 100)} % de aciertos. Mira en el entrenador qué personas y tiempos fallas más.`})}); },
-  lset: el => { S.settings[el.dataset.k] = el.dataset.k === "listenRate" ? +el.dataset.v : el.dataset.v; saveLocal(); render(); },
+  lset: el => { S.settings[el.dataset.k] = el.dataset.k === "listenRate" ? +el.dataset.v : el.dataset.v; save(); render(); },
   lstart: el => { if (!hasTTS()) return toast("Este navegador no tiene voz en italiano");
     const m = el.dataset.v; const lvl = S.settings.listenLvl || (currentUnit() || {}).lvl || "A2";
     startSession({dict:"Dictado", hear:"¿Qué has oído?", pair:"Dobles consonantes"}[m] + (m === "pair" ? "" : " · " + lvl), listenQs(m, lvl, m === "dict" ? 8 : 10), {color:"var(--m3)"}); },
   sayQ: el => say(el.dataset.t, el.dataset.slow ? .6 : (S.settings.listenRate || S.settings.rate)),
   hearPick: el => pickAnswer(+el.dataset.v), pairPick: el => pickAnswer(+el.dataset.v), plcPick: el => pickAnswer(+el.dataset.v), sqPick: el => pickAnswer(+el.dataset.v),
-  story: el => { READ = null; if (!S.storie[el.dataset.v]) { S.storie[el.dataset.v] = {}; saveLocal(); } go("story", {id:el.dataset.v}); },
+  story: el => { READ = null; if (!S.storie[el.dataset.v]) { S.storie[el.dataset.v] = {}; save(); } go("story", {id:el.dataset.v}); },
   storyEs: () => { READ.showEs = !READ.showEs; render(); },
   storyPlay: () => { if (READ.playing >= 0) { READ.tok++; READ.playing = -1; try { speechSynthesis.cancel(); } catch {} render(); } else { READ.playing = 0; render(); playStory(0); } },
   sayS: el => { if (READ) { READ.tok = (READ.tok || 0) + 1; READ.playing = -1; } const s = STORIES.find(x => x.id === READ.id); say(s.s[+el.dataset.v][0]);
@@ -2651,11 +2937,10 @@ const A = {
   deck: el => go("deck", {id:el.dataset.v}),
   block: el => go("block", {id:el.dataset.v}),
   study: el => startStudy(el.dataset.kind, el.dataset.v, el.dataset.m),
-  addCustom: () => { const it = $("#cu-it").value.trim(), es = $("#cu-es").value.trim(); if (!it || !es) return toast("Escribe la palabra y su traducción"); S.custom.push({it, es}); save(); render(); toast("Tarjeta añadida"); },
+  addCustom: () => { const it = $("#cu-it").value.trim(), es = $("#cu-es").value.trim(); if (!it || !es) return toast("Escribe la palabra y su traducción"); pushCustom({it, es}); save(); render(); toast("Tarjeta añadida"); },
   delCustom: el => {
-    const i = +el.dataset.v;
-    const re = {}; for (const [k, v] of Object.entries(S.srs)) { if (!k.startsWith("u:")) { re[k] = v; continue; } const j = +k.slice(2); if (j < i) re[k] = v; else if (j > i) re["u:" + (j - 1)] = v; }
-    S.srs = re; S.custom.splice(i, 1); save(); render();
+    const id = el.dataset.v; const c = S.custom.find(x => String(x.id) === id); if (!c) return;
+    S.customDel = Object.assign({}, S.customDel, {[id]: Date.now()}); S.custom = S.custom.filter(x => x !== c); delete S.srs["u:" + id]; save(); render();
   },
   topic: el => go("topic", {id:el.dataset.v}),
   gpractice: el => startGrammar(el.dataset.v, false),
@@ -2664,7 +2949,7 @@ const A = {
   opt: el => chooseOption(+el.dataset.v),
   own: ownAnswer,
   toggleEs: () => { D.showEs = !D.showEs; render(); },
-  dlgAddVocab: () => { let n = 0; D.d.vocab.concat(D.d.frasi).forEach(([it, es]) => { if (!S.custom.some(c => c.it === it)) { S.custom.push({it, es}); n++; } }); save(); toast(n ? `${n} tarjetas añadidas a «Mis tarjetas»` : "Ya estaban en tus tarjetas"); },
+  dlgAddVocab: () => { let n = 0; D.d.vocab.concat(D.d.frasi).forEach(([it, es]) => { if (!S.custom.some(c => c.it === it)) { pushCustom({it, es}); n++; } }); save(); toast(n ? `${n} tarjetas añadidas a «Mis tarjetas»` : "Ya estaban en tus tarjetas"); },
   lookup: el => {
     const w = el.dataset.w.replace(/&#39;/g, "'").replace(/[.,!?;:«»"()]/g, "").replace(/^'+|'+$/g, ""); const tr = lookup(w);
     const story = READ && VIEW.name === "story" ? STORIES.find(x => x.id === READ.id) : null;
@@ -2691,7 +2976,7 @@ const A = {
   addLookup: () => {
     const es = (($("#lk-es") || {}).value || "").trim(); if (!es || !LOOK) return toast("Añade una traducción");
     const c = {it:LOOK.w, es}; if (LOOK.ex) { c.ex = LOOK.ex; c.exEs = LOOK.exEs; }
-    S.custom.push(c); save(); closeSheet(); toast("Añadida a «Mis tarjetas»");
+    pushCustom(c); save(); closeSheet(); toast("Añadida a «Mis tarjetas»");
   },
   aiSetup: () => { AI = null; go("ai"); },
   aiSetupGoal: () => { AI = null; go("ai", {mode:"goal"}); },
@@ -2715,7 +3000,7 @@ const A = {
   tokIn: el => { const st = SES.state || (SES.state = {}); st.sel.push(+el.dataset.v); render(); },
   tokOut: el => { SES.state.sel.splice(+el.dataset.v, 1); render(); },
   flipShow: () => { SES.state = {shown:true}; render(); },
-  flipGrade: el => { const q = SES.qs[SES.i]; const g = +el.dataset.v; grade(q.key, g); if (!q.retry) logStat("flip", g >= 2 ? 1 : 0); if (g === 0) { SES.qs.push({type:"flip", key:q.key, retry:true}); } SES.xp += 1; saveLocal(); nextQ(); },
+  flipGrade: el => { const q = SES.qs[SES.i]; const g = +el.dataset.v; grade(q.key, g); if (!q.retry) logStat("flip", g >= 2 ? 1 : 0); if (g === 0) { SES.qs.push({type:"flip", key:q.key, retry:true}); } SES.xp += 1; save(); nextQ(); },
   resultDone: () => { const v = VIEW; VIEW = STACK.pop() || {name:"today"}; if (v.extra && v.extra.cta === "Ver el mapa") { STACK.length = 0; VIEW = {name:"route"}; MAPVB = null; } NAV = "back"; render(); window.scrollTo(0, 0); },
   // ajustes
   saveSettings: () => {
@@ -2724,10 +3009,23 @@ const A = {
     s.sound = $("#st-sound").checked; s.textSize = +$("#st-size").value; s.theme = $("#st-theme").value;
     applyPrefs(); save(); closeSheet(); render(); toast("Ajustes guardados");
   },
-  exportState: async () => { const t = JSON.stringify(S); try { await navigator.clipboard.writeText(t); toast("Progreso copiado al portapapeles"); } catch { $("#imp").hidden = false; const ta = $("#imp-t"); ta.value = t; ta.select(); toast("Selecciona y copia el texto"); } },
+  exportState: async () => {
+    const t = JSON.stringify(S);
+    try { await navigator.clipboard.writeText(t); toast("Progreso copiado. Pégalo en la app de Claude: Ajustes → Tu progreso"); }
+    catch { if (!$("#imp")) openSettings(); $("#imp").hidden = false; const ta = $("#imp-t"); ta.value = t; ta.focus(); ta.select(); toast("Selecciona el texto y cópialo"); }
+  },
   importOpen: () => { $("#imp").hidden = false; $("#imp-t").focus(); },
-  importDo: () => { try { const s = JSON.parse($("#imp-t").value); if (!s || !s.srs) throw 0; S = migrate(s); applyPrefs(); save(); closeSheet(); render(); toast("Progreso importado"); } catch { toast("El texto no es un progreso válido"); } },
-  resetArm: el => { if (el.dataset.armed) { S = fresh(); save(); closeSheet(); tab("today"); toast("Progreso borrado"); } else { el.dataset.armed = "1"; el.textContent = "Toca otra vez para confirmar"; el.style.color = "var(--bad)"; } },
+  importDo: () => {
+    let s; try { s = JSON.parse($("#imp-t").value); } catch { s = null; }
+    if (!s || typeof s !== "object" || !s.srs) return toast("Ese texto no es un progreso válido");
+    const imp = migrate(s); imp.epoch = +S.epoch || 0; S = mergeState(S, imp); applyPrefs(); save(); closeSheet(); render(); toast("Progreso sumado al que ya tenías");
+  },
+  bkRestore: el => {
+    if (!el.dataset.armed) { el.dataset.armed = "1"; el.textContent = "Toca otra vez"; el.style.color = "var(--bad)"; return; }
+    el.disabled = true; el.textContent = "Restaurando…";
+    restoreBackup(el.dataset.v).then(() => { closeSheet(); STACK.length = 0; VIEW = {name:"today"}; render(); toast("Copia restaurada"); }, () => { el.disabled = false; el.textContent = "Restaurar"; delete el.dataset.armed; toast("No se pudo restaurar. Prueba otra vez."); });
+  },
+  resetArm: el => { if (el.dataset.armed) { const go0 = () => { S = fresh(); S.epoch = Date.now(); save(); closeSheet(); tab("today"); toast("Progreso borrado"); }; if (SYNC.mode === "account" && syncReady()) { el.disabled = true; writeBackup("antes-de-borrar-" + Date.now(), "Antes de borrar todo").then(go0, go0); } else go0(); } else { el.dataset.armed = "1"; el.textContent = "Toca otra vez para confirmar"; el.style.color = "var(--bad)"; } },
 };
 document.addEventListener("click", e => {
   const el = e.target.closest("[data-a]"); if (!el) return;

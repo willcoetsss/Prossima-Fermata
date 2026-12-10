@@ -63,3 +63,13 @@ REGISTRO DE CAMBIOS
 2026-12-10 · Quitada la pestaña provisional «Firenze» (el progreso no se toca).
              Sus fuentes siguen en _proyecto/firenze por si se quiere recuperar:
              python3 inject.py --app ../app/app.html
+2026-12-10 · FASE 0 · El progreso ya no se pierde.
+             Se guarda en tu cuenta con cada respuesta (antes solo al acabar una
+             sesión) y se sube al cerrar o al pasar a segundo plano. Si no hay
+             conexión, espera y se sube al volver. Dos dispositivos ya no se
+             pisan: el progreso se FUSIONA (nunca se reemplaza), y un dispositivo
+             vacío o recién instalado no puede borrar nada. Copia de seguridad
+             diaria en tu cuenta (las 30 últimas) con botón de restaurar.
+             Indicador «Guardado en tu cuenta · hace X». La web de GitHub avisa
+             de que solo guarda en ese navegador y permite copiar el progreso
+             para sumarlo a la app de Claude. 43 pruebas automáticas superadas.
