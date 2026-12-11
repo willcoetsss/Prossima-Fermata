@@ -1,6 +1,6 @@
 // Service worker de Prossima Fermata: la app funciona sin conexión y se actualiza sola.
 // Estrategia: red primero (revalidando siempre con el servidor) y, sin conexión, la copia guardada.
-const CACHE = "pf-v5";
+const CACHE = "pf-v6";
 const CORE = ["./", "./index.html", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./apple-touch-icon.png", "./pizza-boh.svg"];
 self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(CORE.map(u => new Request(u, {cache: "reload"})))).then(() => self.skipWaiting())); });
 self.addEventListener("activate", e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())); });

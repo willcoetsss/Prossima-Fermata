@@ -10,6 +10,7 @@ Guarda lo necesario para que Claude pueda regenerar la app y los documentos en c
 | `logo/` | `pizza.py` genera `pizza-boh.svg` | Los iconos PNG se renderizan desde el SVG. |
 | `documentos/` | `build_deck.js` (presentación .pptx), `build_doc.js` (descripción .docx), capturas e imágenes, `online/project` (presentación online de Claude) | `node build_deck.js` y `node build_doc.js` |
 | `firenze/` | **Retirada el 2026-12-10** (ya no está en la app). Pestaña provisional Firenze: `dialogues.txt` (10 conversaciones, formato de `build.py`), `extra.py` (mazo, frases, notas, escenas), `firenze.js` (código de la pestaña), `inject.py` | `python3 inject.py` la inserta en `app.html` entre marcadores TEMPORAL FIRENZE; `python3 inject.py --quitar` la elimina sin dejar rastro. |
+| `oral/` | Repaso del examen oral A2: `oral_data.py` (11 temas: conversación, ideas, frases, preguntas), `oral.js` (pantallas y reproductor con dos voces) | `python3 _proyecto/oral/inject_oral.py _proyecto/app/app.html` (actualiza sin duplicar) |
 | `pruebas/` | `test_sync.js`: 43 comprobaciones del guardado (fusión, dos dispositivos, sin conexión, nube caída, copias…) con una base de datos simulada | `node _proyecto/pruebas/test_sync.js` (Playwright; abre `index.html` del repo) |
 | `carpeta/` | `LEEME.txt` con el registro de cambios y los textos de la app | Se copian a `C:\MIS ARCHIVOS\PROYECTOS CLAUDE\Prossima Fermata` |
 

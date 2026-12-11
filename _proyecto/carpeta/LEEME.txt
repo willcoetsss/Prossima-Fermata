@@ -73,3 +73,11 @@ REGISTRO DE CAMBIOS
              Indicador «Guardado en tu cuenta · hace X». La web de GitHub avisa
              de que solo guarda en ese navegador y permite copiar el progreso
              para sumarlo a la app de Claude. 43 pruebas automáticas superadas.
+2026-12-11 · Repaso del EXAMEN ORAL A2 (17 de diciembre). 11 conversaciones de
+             unos 2 minutos entre dos italianos, una por tema del profesor
+             (ciudad, campo, vacaciones, viajes, fiestas, cocina, familia, ropa,
+             casa, cursos de idiomas, redes sociales), para escuchar con dos
+             voces. Cada tema trae ideas para hablar, frases útiles, preguntas
+             con respuesta modelo y una situación para la interacción en pareja.
+             Además: cómo es el examen, presentación modelo y frases para
+             interactuar. Está en Hoy y en Hablar.
