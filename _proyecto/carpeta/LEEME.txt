@@ -81,3 +81,7 @@ REGISTRO DE CAMBIOS
              con respuesta modelo y una situación para la interacción en pareja.
              Además: cómo es el examen, presentación modelo y frases para
              interactuar. Está en Hoy y en Hablar.
+2026-12-17 · Oral: las 11 conversaciones ahora son AUDIO GRABADO (voces Sara y
+             Nicola), que suena aunque el móvil esté en silencio. Si el audio
+             no carga, la app vuelve a la voz del navegador. Velocidad lenta,
+             normal o rápida, y la frase que suena se resalta.

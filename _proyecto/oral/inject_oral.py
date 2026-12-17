@@ -10,6 +10,11 @@ t = re.sub(r'\n<script id="oral" type="application/json">.*?</script>', "", t, f
 t = re.sub(r"/\* ===== Repaso del examen oral A2.*?/\* ===== FIN repaso del examen oral ===== \*/\n\n", "", t, flags=re.S)
 t = re.sub(r"\n/\* ORAL css \*/.*?/\* FIN ORAL css \*/", "", t, flags=re.S)
 
+times = {}
+tf = HERE / "audio-times.json"
+if tf.exists(): times = json.load(open(tf))
+for tp in od.TOPICS:
+    if tp["id"] in times: tp.update(times[tp["id"]])   # offs (inicio de cada línea, s) y dur
 data = {"exam": od.EXAM, "topics": od.TOPICS}
 js = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
 m = re.search(r'<script id="mapdata"[^>]*>.*?</script>', t, flags=re.S)
